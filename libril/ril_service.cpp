@@ -126,6 +126,27 @@ void convertRilDataCallListToHal(void *response, size_t responseLen,
 
 void convertRilCellInfoListToHal(void *response, size_t responseLen, hidl_vec<CellInfo>& records);
 
+// Leadcore legacy RIL (vendor version 9) returns a 44-byte setupDataCall/
+// dataCallList response with an extra reserved int and an APN string:
+// status, suggestedRetryTime, cid, active, reserved,
+// type, ifname, apn, addresses, dnses, gateways.
+struct LeadcoreDataCallResponse {
+    int status;
+    int suggestedRetryTime;
+    int cid;
+    int active;
+    int reserved;
+    char *type;
+    char *ifname;
+    char *apn;
+    char *addresses;
+    char *dnses;
+    char *gateways;
+};
+
+void convertLeadcoreDataCallToHal(LeadcoreDataCallResponse *dcResponse,
+        SetupDataCallResult& dcResult);
+
 struct RadioImpl : public V1_1::IRadio {
     int32_t mSlotId;
     sp<IRadioResponse> mRadioResponse;
@@ -1120,16 +1141,17 @@ Return<void> RadioImpl::setupDataCall(int32_t serial, RadioTechnology radioTechn
 #endif
 
     if (s_vendorFunctions->version >= 4 && s_vendorFunctions->version <= 14) {
-        const hidl_string &protocol =
-                (isRoaming ? dataProfileInfo.roamingProtocol : dataProfileInfo.protocol);
-        dispatchStrings(serial, mSlotId, RIL_REQUEST_SETUP_DATA_CALL, true, 7,
+        // Leadcore's RIL version 9 expects the roaming protocol as the 8th
+        // legacy argument and dereferences it unconditionally.
+        dispatchStrings(serial, mSlotId, RIL_REQUEST_SETUP_DATA_CALL, true, 8,
             std::to_string((int) radioTechnology + 2).c_str(),
             std::to_string((int) dataProfileInfo.profileId).c_str(),
             dataProfileInfo.apn.c_str(),
             dataProfileInfo.user.c_str(),
             dataProfileInfo.password.c_str(),
             std::to_string((int) dataProfileInfo.authType).c_str(),
-            protocol.c_str());
+            dataProfileInfo.protocol.c_str(),
+            dataProfileInfo.roamingProtocol.c_str());
     } else if (s_vendorFunctions->version >= 15) {
         char *mvnoTypeStr = NULL;
         if (!convertMvnoTypeToString(dataProfileInfo.mvnoType, mvnoTypeStr)) {
@@ -1920,7 +1942,18 @@ Return<void> RadioImpl::getDeviceIdentity(int32_t serial) {
 #if VDBG
     RLOGD("getDeviceIdentity: serial %d", serial);
 #endif
-    dispatchVoid(serial, mSlotId, RIL_REQUEST_DEVICE_IDENTITY);
+    /* lte26007: the Leadcore reference-ril implements the deprecated
+     * RIL_REQUEST_GET_IMEI (38) / GET_IMEISV (39) requests but not
+     * RIL_REQUEST_DEVICE_IDENTITY (98), which it rejects with
+     * REQUEST_NOT_SUPPORTED.  Keep the DEVICE_IDENTITY token/parser so Q
+     * receives the 4-field response format, but ask the vendor for GET_IMEI
+     * instead; radio::getDeviceIdentityResponse() converts the legacy
+     * single-string payload. */
+    RequestInfo *pRI = android::addRequestToList(serial, mSlotId,
+            RIL_REQUEST_DEVICE_IDENTITY);
+    if (pRI != NULL) {
+        CALL_ONREQUEST(RIL_REQUEST_GET_IMEI, NULL, 0, pRI, mSlotId);
+    }
     return Void();
 }
 
@@ -3019,44 +3052,156 @@ int responseInt(RadioResponseInfo& responseInfo, int serial, int responseType, R
     return ret;
 }
 
+namespace {
+
+bool isValidRilIndex(int index, int numApplications) {
+    return index == -1 || (index >= 0 && index < numApplications);
+}
+
+bool isValidRilAppStatus(const RIL_AppStatus& appStatus) {
+    return static_cast<int>(appStatus.app_type) >= RIL_APPTYPE_UNKNOWN
+            && static_cast<int>(appStatus.app_type) <= RIL_APPTYPE_ISIM
+            && static_cast<int>(appStatus.app_state) >= RIL_APPSTATE_UNKNOWN
+            && static_cast<int>(appStatus.app_state) <= RIL_APPSTATE_READY
+            && static_cast<int>(appStatus.perso_substate) >= RIL_PERSOSUBSTATE_UNKNOWN
+            && static_cast<int>(appStatus.perso_substate) <= RIL_PERSOSUBSTATE_RUIM_RUIM_PUK
+            && static_cast<int>(appStatus.pin1) >= RIL_PINSTATE_UNKNOWN
+            && static_cast<int>(appStatus.pin1) <= RIL_PINSTATE_ENABLED_PERM_BLOCKED
+            && static_cast<int>(appStatus.pin2) >= RIL_PINSTATE_UNKNOWN
+            && static_cast<int>(appStatus.pin2) <= RIL_PINSTATE_ENABLED_PERM_BLOCKED;
+}
+
+int normalizeRilAppIndex(int index, int vendorVersion) {
+    // Older vendor RILs use CARD_MAX_APPS as the "not present" sentinel,
+    // while RIL_CardStatus_v6 documents -1 for that value.
+    return vendorVersion < 12 && index == RIL_CARD_MAX_APPS ? -1 : index;
+}
+
+bool convertRilCardStatus(int cardState, int universalPinState,
+                          int gsmUmtsSubscriptionAppIndex,
+                          int cdmaSubscriptionAppIndex, int imsSubscriptionAppIndex,
+                          int numApplications, const RIL_AppStatus* applications,
+                          int vendorVersion, CardStatus* cardStatus,
+                          const char** invalidReason) {
+    gsmUmtsSubscriptionAppIndex = normalizeRilAppIndex(gsmUmtsSubscriptionAppIndex,
+            vendorVersion);
+    cdmaSubscriptionAppIndex = normalizeRilAppIndex(cdmaSubscriptionAppIndex, vendorVersion);
+    imsSubscriptionAppIndex = normalizeRilAppIndex(imsSubscriptionAppIndex, vendorVersion);
+
+    if (cardState < RIL_CARDSTATE_ABSENT || cardState > RIL_CARDSTATE_RESTRICTED) {
+        *invalidReason = "invalid card state";
+        return false;
+    }
+    if (universalPinState < RIL_PINSTATE_UNKNOWN
+            || universalPinState > RIL_PINSTATE_ENABLED_PERM_BLOCKED) {
+        *invalidReason = "invalid universal PIN state";
+        return false;
+    }
+    if (numApplications < 0 || numApplications > RIL_CARD_MAX_APPS) {
+        *invalidReason = "invalid application count";
+        return false;
+    }
+    if (numApplications != 0 && applications == nullptr) {
+        *invalidReason = "missing application array";
+        return false;
+    }
+    if (!isValidRilIndex(gsmUmtsSubscriptionAppIndex, numApplications)
+            || !isValidRilIndex(cdmaSubscriptionAppIndex, numApplications)
+            || !isValidRilIndex(imsSubscriptionAppIndex, numApplications)) {
+        *invalidReason = "invalid application index";
+        return false;
+    }
+    cardStatus->applications.resize(numApplications);
+    for (int i = 0; i < numApplications; i++) {
+        RIL_AppStatus rilAppStatus = applications[i];
+        if (vendorVersion < 12 && cardState == RIL_CARDSTATE_PRESENT
+                && i == gsmUmtsSubscriptionAppIndex
+                && rilAppStatus.app_type == RIL_APPTYPE_UNKNOWN) {
+            // Leadcore RIL v9 identifies the active 3GPP app by index but leaves
+            // its type unknown. The generic RIL needs a SIM/USIM type to create
+            // IccRecords; use USIM, as the reference RIL does for a ready GSM app.
+            rilAppStatus.app_type = RIL_APPTYPE_USIM;
+        }
+        if (!isValidRilAppStatus(rilAppStatus)) {
+            *invalidReason = "invalid application status";
+            return false;
+        }
+        AppStatus& appStatus = cardStatus->applications[i];
+        appStatus.appType = static_cast<AppType>(rilAppStatus.app_type);
+        appStatus.appState = static_cast<AppState>(rilAppStatus.app_state);
+        appStatus.persoSubstate = static_cast<PersoSubstate>(rilAppStatus.perso_substate);
+        appStatus.aidPtr = convertCharPtrToHidlString(rilAppStatus.aid_ptr);
+        appStatus.appLabelPtr = convertCharPtrToHidlString(rilAppStatus.app_label_ptr);
+        appStatus.pin1Replaced = rilAppStatus.pin1_replaced;
+        appStatus.pin1 = static_cast<PinState>(rilAppStatus.pin1);
+        appStatus.pin2 = static_cast<PinState>(rilAppStatus.pin2);
+    }
+
+    cardStatus->cardState = static_cast<CardState>(cardState);
+    cardStatus->universalPinState = static_cast<PinState>(universalPinState);
+    cardStatus->gsmUmtsSubscriptionAppIndex = gsmUmtsSubscriptionAppIndex;
+    cardStatus->cdmaSubscriptionAppIndex = cdmaSubscriptionAppIndex;
+    cardStatus->imsSubscriptionAppIndex = imsSubscriptionAppIndex;
+    cardStatus->applications.resize(numApplications);
+    return true;
+}
+
+}  // namespace
+
 int radio::getIccCardStatusResponse(int slotId,
                                    int responseType, int serial, RIL_Errno e,
                                    void *response, size_t responseLen) {
     if (radioService[slotId]->mRadioResponse != NULL) {
         RadioResponseInfo responseInfo = {};
         populateResponseInfo(responseInfo, serial, responseType, e);
-        CardStatus cardStatus = {CardState::ABSENT, PinState::UNKNOWN, -1, -1, -1, {}};
-        RIL_CardStatus_v6 *p_cur = ((RIL_CardStatus_v6 *) response);
-        if (response == NULL || responseLen != sizeof(RIL_CardStatus_v6)
-                || p_cur->gsm_umts_subscription_app_index >= p_cur->num_applications
-                || p_cur->cdma_subscription_app_index >= p_cur->num_applications
-                || p_cur->ims_subscription_app_index >= p_cur->num_applications) {
-            RLOGE("getIccCardStatusResponse: Invalid response");
-            if (e == RIL_E_SUCCESS) responseInfo.error = RadioError::INVALID_RESPONSE;
-        } else {
-            cardStatus.cardState = (CardState) p_cur->card_state;
-            cardStatus.universalPinState = (PinState) p_cur->universal_pin_state;
-            cardStatus.gsmUmtsSubscriptionAppIndex = p_cur->gsm_umts_subscription_app_index;
-            cardStatus.cdmaSubscriptionAppIndex = p_cur->cdma_subscription_app_index;
-            cardStatus.imsSubscriptionAppIndex = p_cur->ims_subscription_app_index;
+        // Do not report a parse failure as a normal ABSENT card.  The framework
+        // must be able to distinguish a malformed legacy-RIL payload from a
+        // valid no-card response.
+        CardStatus cardStatus = {CardState::ERROR, PinState::UNKNOWN, -1, -1, -1, {}};
+        const int vendorVersion = s_vendorFunctions != nullptr
+                ? s_vendorFunctions->version : -1;
+        const char* layout = "none";
+        const char* invalidReason = "vendor error";
+        bool valid = false;
 
-            RIL_AppStatus *rilAppStatus = p_cur->applications;
-            cardStatus.applications.resize(p_cur->num_applications);
-            AppStatus *appStatus = cardStatus.applications.data();
-#if VDBG
-            RLOGD("getIccCardStatusResponse: num_applications %d", p_cur->num_applications);
-#endif
-            for (int i = 0; i < p_cur->num_applications; i++) {
-                appStatus[i].appType = (AppType) rilAppStatus[i].app_type;
-                appStatus[i].appState = (AppState) rilAppStatus[i].app_state;
-                appStatus[i].persoSubstate = (PersoSubstate) rilAppStatus[i].perso_substate;
-                appStatus[i].aidPtr = convertCharPtrToHidlString(rilAppStatus[i].aid_ptr);
-                appStatus[i].appLabelPtr = convertCharPtrToHidlString(
-                        rilAppStatus[i].app_label_ptr);
-                appStatus[i].pin1Replaced = rilAppStatus[i].pin1_replaced;
-                appStatus[i].pin1 = (PinState) rilAppStatus[i].pin1;
-                appStatus[i].pin2 = (PinState) rilAppStatus[i].pin2;
+        if (e == RIL_E_SUCCESS && response != nullptr) {
+            // RIL_CardStatus_v5 and v6 differ by one int field in the header;
+            // never reinterpret one layout as the other.  Exact-size matching
+            // also lets old vendor RILs work when they report a newer version.
+            if (responseLen == sizeof(RIL_CardStatus_v6)) {
+                const RIL_CardStatus_v6* status =
+                        static_cast<const RIL_CardStatus_v6*>(response);
+                layout = "v6";
+                valid = convertRilCardStatus(status->card_state,
+                        status->universal_pin_state,
+                        status->gsm_umts_subscription_app_index,
+                        status->cdma_subscription_app_index,
+                        status->ims_subscription_app_index,
+                        status->num_applications, status->applications, vendorVersion,
+                        &cardStatus, &invalidReason);
+            } else if (responseLen == sizeof(RIL_CardStatus_v5)) {
+                const RIL_CardStatus_v5* status =
+                        static_cast<const RIL_CardStatus_v5*>(response);
+                layout = "v5";
+                valid = convertRilCardStatus(status->card_state,
+                        status->universal_pin_state,
+                        status->gsm_umts_subscription_app_index,
+                        status->cdma_subscription_app_index, -1,
+                        status->num_applications, status->applications, vendorVersion,
+                        &cardStatus, &invalidReason);
+            } else {
+                invalidReason = "unexpected response length";
             }
+        } else if (response == nullptr) {
+            invalidReason = "null response";
+        } else {
+            invalidReason = "vendor returned error";
+        }
+
+        if (!valid) {
+            RLOGE("getIccCardStatusResponse: rejected slot=%d layout=%s: %s",
+                    slotId, layout, invalidReason);
+            if (e == RIL_E_SUCCESS) responseInfo.error = RadioError::INVALID_RESPONSE;
         }
 
         Return<void> retStatus = radioService[slotId]->mRadioResponse->
@@ -3869,9 +4014,16 @@ int radio::getVoiceRegistrationStateResponse(int slotId,
                RLOGE("getVoiceRegistrationStateResponse Invalid response: NULL");
                if (e == RIL_E_SUCCESS) responseInfo.error = RadioError::INVALID_RESPONSE;
         } else if (s_vendorFunctions->version <= 14) {
-            if (numStrings != 15) {
+            if (numStrings != 15 && numStrings != 4) {
                 RLOGE("getVoiceRegistrationStateResponse Invalid response: NULL");
                 if (e == RIL_E_SUCCESS) responseInfo.error = RadioError::INVALID_RESPONSE;
+            } else if (numStrings == 4) {
+                // Leadcore legacy RIL returns only {regState, lac, cid, rat}.
+                char **resp = (char **) response;
+                voiceRegResponse.regState = (RegState) ATOI_NULL_HANDLED_DEF(resp[0], 4);
+                voiceRegResponse.rat = ATOI_NULL_HANDLED_DEF(resp[3], 0);
+                fillCellIdentityFromVoiceRegStateResponseString(voiceRegResponse.cellIdentity,
+                        numStrings, resp);
             } else {
                 char **resp = (char **) response;
                 voiceRegResponse.regState = (RegState) ATOI_NULL_HANDLED_DEF(resp[0], 4);
@@ -3932,9 +4084,19 @@ int radio::getDataRegistrationStateResponse(int slotId,
             if (e == RIL_E_SUCCESS) responseInfo.error = RadioError::INVALID_RESPONSE;
         } else if (s_vendorFunctions->version <= 14) {
             int numStrings = responseLen / sizeof(char *);
-            if ((numStrings != 6) && (numStrings != 11) && (numStrings != 13)) {
+            if ((numStrings != 6) && (numStrings != 11) && (numStrings != 13)
+                    && (numStrings != 4)) {
                 RLOGE("getDataRegistrationStateResponse Invalid response: NULL");
                 if (e == RIL_E_SUCCESS) responseInfo.error = RadioError::INVALID_RESPONSE;
+            } else if (numStrings == 4) {
+                // Leadcore legacy RIL returns only {regState, lac, cid, rat}.
+                char **resp = (char **) response;
+                dataRegResponse.regState = (RegState) ATOI_NULL_HANDLED_DEF(resp[0], 4);
+                dataRegResponse.rat = ATOI_NULL_HANDLED_DEF(resp[3], 0);
+                dataRegResponse.reasonDataDenied = -1;
+                dataRegResponse.maxDataCalls = 1;
+                fillCellIdentityFromVoiceRegStateResponseString(dataRegResponse.cellIdentity,
+                        numStrings, resp);
             } else {
                 char **resp = (char **) response;
                 dataRegResponse.regState = (RegState) ATOI_NULL_HANDLED_DEF(resp[0], 4);
@@ -4136,6 +4298,9 @@ int radio::setupDataCallResponse(int slotId,
             result.dnses = hidl_string();
             result.gateways = hidl_string();
             result.pcscf = hidl_string();
+        } else if (s_vendorFunctions->version <= 9
+                && responseLen == sizeof(LeadcoreDataCallResponse)) {
+            convertLeadcoreDataCallToHal((LeadcoreDataCallResponse *) response, result);
         } else if ((responseLen % sizeof(RIL_Data_Call_Response_v11)) == 0) {
             convertRilDataCallToHal((RIL_Data_Call_Response_v11 *) response, result);
         } else if ((responseLen % sizeof(RIL_Data_Call_Response_v9)) == 0) {
@@ -5659,7 +5824,16 @@ int radio::getDeviceIdentityResponse(int slotId,
 
         int numStrings = responseLen / sizeof(char *);
         hidl_string emptyString;
-        if (response == NULL || numStrings != 4) {
+        if (response != NULL && responseLen == sizeof(char *)) {
+            /* lte26007: legacy GET_IMEI (request 38) returns a single IMEI
+             * string with responselen == sizeof(char *) (old reference-ril
+             * convention).  4-string DEVICE_IDENTITY responses are 16 bytes. */
+            Return<void> retStatus
+                    = radioService[slotId]->mRadioResponse->getDeviceIdentityResponse(responseInfo,
+                    convertCharPtrToHidlString((char *) response),
+                    emptyString, emptyString, emptyString);
+            radioService[slotId]->checkReturnStatus(retStatus);
+        } else if (response == NULL || numStrings != 4) {
             RLOGE("getDeviceIdentityResponse Invalid response: NULL");
             if (e == RIL_E_SUCCESS) responseInfo.error = RadioError::INVALID_RESPONSE;
             Return<void> retStatus
@@ -6252,6 +6426,11 @@ int radio::setDataAllowedResponse(int slotId,
     if (radioService[slotId]->mRadioResponse != NULL) {
         RadioResponseInfo responseInfo = {};
         populateResponseInfo(responseInfo, serial, responseType, e);
+        // Leadcore legacy RIL does not implement RIL_REQUEST_ALLOW_DATA. Treat
+        // it like reference-ril's no-op success so PhoneSwitcher stops retrying.
+        if (s_vendorFunctions->version <= 9 && e == RIL_E_REQUEST_NOT_SUPPORTED) {
+            responseInfo.error = RadioError::NONE;
+        }
         Return<void> retStatus
                 = radioService[slotId]->mRadioResponse->setDataAllowedResponse(responseInfo);
         radioService[slotId]->checkReturnStatus(retStatus);
@@ -6884,9 +7063,27 @@ int radio::radioStateChangedInd(int slotId,
                                  int indicationType, int token, RIL_Errno e, void *response,
                                  size_t responseLen) {
     if (radioService[slotId] != NULL && radioService[slotId]->mRadioIndication != NULL) {
-        RadioState radioState =
-                (RadioState) CALL_ONSTATEREQUEST(slotId);
-        RLOGD("radioStateChangedInd: radioState %d", radioState);
+        RIL_RadioState vendorState =
+                (RIL_RadioState) CALL_ONSTATEREQUEST(slotId);
+        RadioState radioState;
+        switch (vendorState) {
+            case RADIO_STATE_OFF:
+                radioState = RadioState::OFF;
+                break;
+            case RADIO_STATE_UNAVAILABLE:
+                radioState = RadioState::UNAVAILABLE;
+                break;
+            default:
+                /* lte26007: the Leadcore reference-ril returns legacy detailed
+                 * RIL_RadioState values (2..9 SIM/RUIM/NV states and 10 RADIO_STATE_ON)
+                 * while the radio is powered on.  Q HIDL only has OFF=0, UNAVAILABLE=1
+                 * and ON=10, and RadioIndication.java throws on any other value.
+                 * Normalize all powered-on legacy states to RadioState::ON. */
+                radioState = RadioState::ON;
+                break;
+        }
+        RLOGD("radioStateChangedInd: vendorState %d -> radioState %d",
+                vendorState, radioState);
         Return<void> retStatus = radioService[slotId]->mRadioIndication->radioStateChanged(
                 convertIntToRadioIndicationType(indicationType), radioState);
         radioService[slotId]->checkReturnStatus(retStatus);
@@ -7225,6 +7422,22 @@ int radio::currentSignalStrengthInd(int slotId,
     return 0;
 }
 
+void convertLeadcoreDataCallToHal(LeadcoreDataCallResponse *dcResponse,
+        SetupDataCallResult& dcResult) {
+    dcResult.status = (DataCallFailCause) dcResponse->status;
+    dcResult.suggestedRetryTime = dcResponse->suggestedRetryTime;
+    dcResult.cid = dcResponse->cid;
+    dcResult.active = dcResponse->active;
+    dcResult.type = convertCharPtrToHidlString(dcResponse->type);
+    dcResult.ifname = convertCharPtrToHidlString(dcResponse->ifname);
+    // dcResponse->apn has no equivalent field in SetupDataCallResult.
+    dcResult.addresses = convertCharPtrToHidlString(dcResponse->addresses);
+    dcResult.dnses = convertCharPtrToHidlString(dcResponse->dnses);
+    dcResult.gateways = convertCharPtrToHidlString(dcResponse->gateways);
+    dcResult.pcscf = hidl_string();
+    dcResult.mtu = 0;
+}
+
 void convertRilDataCallToHal(RIL_Data_Call_Response_v6 *dcResponse,
         SetupDataCallResult& dcResult) {
     dcResult.status = (DataCallFailCause) dcResponse->status;
@@ -7274,7 +7487,16 @@ void convertRilDataCallListToHal(void *response, size_t responseLen,
         hidl_vec<SetupDataCallResult>& dcResultList) {
     int num;
 
-    if ((responseLen % sizeof(RIL_Data_Call_Response_v11)) == 0) {
+    if (response != nullptr && s_vendorFunctions->version <= 9
+            && (responseLen % sizeof(LeadcoreDataCallResponse)) == 0) {
+        num = responseLen / sizeof(LeadcoreDataCallResponse);
+        LeadcoreDataCallResponse *dcResponse =
+                (LeadcoreDataCallResponse *) response;
+        dcResultList.resize(num);
+        for (int i = 0; i < num; i++) {
+            convertLeadcoreDataCallToHal(&dcResponse[i], dcResultList[i]);
+        }
+    } else if ((responseLen % sizeof(RIL_Data_Call_Response_v11)) == 0) {
         num = responseLen / sizeof(RIL_Data_Call_Response_v11);
         RIL_Data_Call_Response_v11 *dcResponse = (RIL_Data_Call_Response_v11 *) response;
         dcResultList.resize(num);

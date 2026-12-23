@@ -1,18 +1,23 @@
 # Copyright 2006 The Android Open Source Project
 
-ifneq ($(BOARD_PROVIDES_LIBRIL),true)
-
 LOCAL_PATH:= $(call my-dir)
 include $(CLEAR_VARS)
 
+# lte26007: BOARD_PROVIDES_LIBRIL 时仍编译（满足 rild 构建依赖），
+# 但安装到 /system/lib，避免与联芯 vendor 的 libril.so（/system/vendor/lib）冲突
+ifeq ($(BOARD_PROVIDES_LIBRIL),true)
+LOCAL_VENDOR_MODULE := false
+else
 LOCAL_VENDOR_MODULE := true
+endif
 
 LOCAL_SRC_FILES:= \
     ril.cpp \
     ril_event.cpp\
     RilSapSocket.cpp \
     ril_service.cpp \
-    sap_service.cpp
+    sap_service.cpp \
+    lte26007_compat.cpp
 
 LOCAL_SHARED_LIBRARIES := \
     liblog \
@@ -55,4 +60,3 @@ LOCAL_SANITIZE := integer
 
 include $(BUILD_SHARED_LIBRARY)
 
-endif # BOARD_PROVIDES_LIBRIL

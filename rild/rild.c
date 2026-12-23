@@ -205,12 +205,27 @@ int main(int argc, char **argv) {
         argc = make_argv(args, rilArgv);
     }
 
+#ifndef LTE26007_VENDOR_RIL
     rilArgv[argc++] = "-c";
     rilArgv[argc++] = (char*)clientId;
+#endif
     RLOGD("RIL_Init argc = %d clientId = %s", argc, rilArgv[argc-1]);
 
     // Make sure there's a reasonable argv[0]
+#ifdef LTE26007_VENDOR_RIL
+    // 联芯 libreference-ril.so 用 atoi(argv[0]) 作为 rild 实例号(0/1)，
+    // 且其 getopt 不识别 -c。rild 服务以 -c 1/-c 2 启动对应 slot1/slot2，
+    // 这里把 vendor 实例号转换为 clientId-1。
+    {
+        static char vendorRilId[8];
+        int rid = atoi(clientId) - 1;
+        if (rid < 0) rid = 0;
+        snprintf(vendorRilId, sizeof(vendorRilId), "%d", rid);
+        rilArgv[0] = vendorRilId;
+    }
+#else
     rilArgv[0] = argv[0];
+#endif
 
     funcs = rilInit(&s_rilEnv, argc, rilArgv);
     RLOGD("RIL_Init rilInit completed");

@@ -5,6 +5,11 @@
 LOCAL_PATH:= $(call my-dir)
 include $(CLEAR_VARS)
 
+# lte26007: 使用联芯 vendor 的 libreference-ril.so（闭源 RIL 实现），
+# 跳过 AOSP 源码模块以避免与 vendor blobs 安装目标冲突。
+ifneq ($(TARGET_DEVICE),lte26007)
+
+
 LOCAL_SRC_FILES:= \
     reference-ril.c \
     atchannel.c \
@@ -50,3 +55,5 @@ else
   LOCAL_MODULE:= reference-ril
   include $(BUILD_EXECUTABLE)
 endif
+
+endif # TARGET_DEVICE != lte26007
